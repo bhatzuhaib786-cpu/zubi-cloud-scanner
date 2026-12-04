@@ -16,6 +16,7 @@ STATE_FILE = "alert_cache.json"
 SL_ATR_MULT = 1.4
 TP1_RR = 1.5
 TP2_RR = 2.5
+MIN_SL_PCT = 0.65
 COOLDOWN_SECONDS = 7200
 
 
@@ -59,6 +60,8 @@ def get_contracts_and_tickers():
     for item in c_resp.get("data", []):
         sym = item.get("symbol", "")
         if not sym.endswith("_USDT") or item.get("state") != 0:
+            continue
+        if "STOCK" in sym.upper():
             continue
         maker = float(item.get("makerFeeRate", 0.0002))
         taker = float(item.get("takerFeeRate", 0.0006))
@@ -174,6 +177,10 @@ def analyze_symbol(sym: str, meta: dict):
             return None
 
         sl_dist = curr_atr * SL_ATR_MULT
+        sl_pct = (sl_dist / price) * 100
+        if sl_pct < MIN_SL_PCT:
+            return None
+
         if direction == "LONG":
             sl = price - sl_dist
             tp1 = price + (sl_dist * TP1_RR)
