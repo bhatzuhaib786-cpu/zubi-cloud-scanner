@@ -8,9 +8,10 @@ from datetime import datetime, timezone
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-BASE_URL = "https://fapi.binance.com"
+# Unrestricted global public market feed (works on GitHub US runners with zero API keys)
+BASE_URL = "https://www.okx.com"
 TOP_PAIRS_LIMIT = 45
-MIN_24H_QUOTE_VOL = 15_000_000  # $15M minimum liquidity
+MIN_24H_QUOTE_VOL = 10_000_000  # $10M minimum 24h liquidity
 MAX_SIGNALS_PER_SCAN = 3
 RR_TARGET = 1.3  # High-win-rate 1.3R target
 
@@ -34,58 +35,66 @@ def send_telegram(text: str):
 
 
 def get_top_symbols():
-    """Fetch top liquid perpetual futures symbols from Binance public API (zero auth)."""
-    r = requests.get(f"{BASE_URL}/fapi/v1/ticker/24hr", timeout=15)
+    """Fetch top liquid perpetual swap symbols from unrestricted public API (zero auth)."""
+    r = requests.get(f"{BASE_URL}/api/v5/market/tickers?instType=SWAP", timeout=15)
     r.raise_for_status()
-    tickers = r.json()
+    tickers = r.json().get("data", [])
 
     zero_fee_candidates = []
     usdt_candidates = []
 
     for t in tickers:
-        sym = t.get("symbol", "")
-        if "_" in sym:  # Skip quarterly delivery contracts
+        inst_id = t.get("instId", "")  # e.g., BTC-USDT-SWAP or BTC-USDC-SWAP
+        parts = inst_id.split("-")
+        if len(parts) != 3 or parts[2] != "SWAP":
             continue
+        base, quote = parts[0], parts[1]
+        if quote not in ("USDT", "USDC"):
+            continue
+
         try:
-            q_vol = float(t.get("quoteVolume", 0))
-            pct_chg = abs(float(t.get("priceChangePercent", 0)))
+            last = float(t.get("last", 0))
+            open24 = float(t.get("open24h", 0))
+            vol_ccy = float(t.get("volCcy24h", 0))  # Volume in base coin
+            q_vol = vol_ccy * last
+            pct_chg = abs((last - open24) / open24 * 100) if open24 > 0 else 0
         except (ValueError, TypeError):
             continue
 
         if q_vol < MIN_24H_QUOTE_VOL or pct_chg < 1.2:
             continue
 
-        # Prioritize USDC and U (0% maker fee promo pairs) first
-        if sym.endswith("USDC") or sym.endswith("U"):
-            zero_fee_candidates.append((sym, q_vol, pct_chg))
-        elif sym.endswith("USDT"):
-            usdt_candidates.append((sym, q_vol, pct_chg))
+        binance_sym = f"{base}{quote}"
+        if quote == "USDC":
+            zero_fee_candidates.append((inst_id, binance_sym, q_vol, pct_chg))
+        else:
+            usdt_candidates.append((inst_id, binance_sym, q_vol, pct_chg))
 
-    zero_fee_candidates.sort(key=lambda x: x[1], reverse=True)
-    usdt_candidates.sort(key=lambda x: x[1], reverse=True)
+    zero_fee_candidates.sort(key=lambda x: x[2], reverse=True)
+    usdt_candidates.sort(key=lambda x: x[2], reverse=True)
 
-    combined = zero_fee_candidates[:20] + usdt_candidates[:TOP_PAIRS_LIMIT]
+    combined = zero_fee_candidates[:15] + usdt_candidates[:TOP_PAIRS_LIMIT]
     seen = set()
     ordered = []
-    for sym, q_vol, pct_chg in combined:
-        if sym not in seen:
-            seen.add(sym)
-            ordered.append((sym, q_vol, pct_chg))
+    for item in combined:
+        if item[1] not in seen:
+            seen.add(item[1])
+            ordered.append(item)
     return ordered[:TOP_PAIRS_LIMIT]
 
 
-def fetch_klines(symbol: str, interval: str, limit: int = 80) -> pd.DataFrame:
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
-    r = requests.get(f"{BASE_URL}/fapi/v1/klines", params=params, timeout=12)
+def fetch_klines(inst_id: str, bar: str, limit: int = 75) -> pd.DataFrame:
+    params = {"instId": inst_id, "bar": bar, "limit": limit}
+    r = requests.get(f"{BASE_URL}/api/v5/market/candles", params=params, timeout=12)
     r.raise_for_status()
-    raw = r.json()
-    cols = [
-        "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
-    ]
+    raw = r.json().get("data", [])
+    # OKX returns newest first -> reverse to chronological order
+    raw = list(reversed(raw))
+    cols = ["ts", "open", "high", "low", "close", "vol", "volCcy", "volCcyQuote", "confirm"]
     df = pd.DataFrame(raw, columns=cols)
-    for c in ["open", "high", "low", "close", "volume"]:
+    for c in ["open", "high", "low", "close", "volCcyQuote"]:
         df[c] = df[c].astype(float)
+    df["volume"] = df["volCcyQuote"]
     return df
 
 
@@ -107,14 +116,14 @@ def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return tr.ewm(alpha=1 / period, adjust=False).mean()
 
 
-def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
-    df_1h = fetch_klines(symbol, "1h", 70)
-    df_30m = fetch_klines(symbol, "30m", 70)
+def analyze_symbol(inst_id: str, binance_sym: str, q_vol: float, pct_chg: float):
+    df_1h = fetch_klines(inst_id, "1H", 70)
+    df_30m = fetch_klines(inst_id, "30m", 70)
 
     if len(df_1h) < 55 or len(df_30m) < 55:
         return None
 
-    # 1H Trend Filter (use last closed candle -2)
+    # 1H Trend Filter (last closed candle -2)
     df_1h["ema20"] = df_1h["close"].ewm(span=20, adjust=False).mean()
     df_1h["ema50"] = df_1h["close"].ewm(span=50, adjust=False).mean()
     df_1h["rsi"] = compute_rsi(df_1h["close"], 14)
@@ -133,7 +142,7 @@ def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
     df_30m["atr"] = compute_atr(df_30m, 14)
     df_30m["vol_ma"] = df_30m["volume"].rolling(20).mean()
 
-    c = df_30m.iloc[-2]   # Last closed 30m candle
+    c = df_30m.iloc[-2]
     prev = df_30m.iloc[-3]
     live_price = df_30m.iloc[-1]["close"]
 
@@ -141,14 +150,14 @@ def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
         return None
 
     vol_ratio = c["volume"] / c["vol_ma"]
-    if vol_ratio < 1.35:  # Require real momentum volume surge
+    if vol_ratio < 1.35:
         return None
 
     candle_range = c["high"] - c["low"]
     if candle_range == 0:
         return None
     body_ratio = abs(c["close"] - c["open"]) / candle_range
-    if body_ratio < 0.45:  # Reject weak doji/wick traps
+    if body_ratio < 0.45:
         return None
 
     atr = c["atr"]
@@ -158,7 +167,6 @@ def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
         if not (48 <= c["rsi"] <= 69):
             return None
         side = "LONG"
-        # Maker Limit Entry placed slightly below live price for 0% / lowest maker fee fill
         entry = round(min(live_price, c["close"]) - (0.12 * atr), 6)
         sl = round(entry - (1.25 * atr), 6)
         tp = round(entry + (1.25 * atr * RR_TARGET), 6)
@@ -168,7 +176,6 @@ def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
         if not (31 <= c["rsi"] <= 52):
             return None
         side = "SHORT"
-        # Maker Limit Entry placed slightly above live price for 0% / lowest maker fee fill
         entry = round(max(live_price, c["close"]) + (0.12 * atr), 6)
         sl = round(entry + (1.25 * atr), 6)
         tp = round(entry - (1.25 * atr * RR_TARGET), 6)
@@ -176,12 +183,13 @@ def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
     else:
         return None
 
-    fee_tag = "0% MAKER FEE (USDC/U)" if (symbol.endswith("USDC") or symbol.endswith("U")) else "LOW MAKER FEE (LIMIT)"
-    if symbol.endswith("USDC") or symbol.endswith("U"):
-        score += 5  # Bonus priority for 0% maker fee pairs
+    is_zero_fee = binance_sym.endswith("USDC")
+    fee_tag = "0% MAKER FEE (USDC PAIR)" if is_zero_fee else "LOW MAKER FEE (LIMIT / CHECK USDC)"
+    if is_zero_fee:
+        score += 5
 
     return {
-        "symbol": symbol,
+        "symbol": binance_sym,
         "side": side,
         "entry": entry,
         "sl": sl,
@@ -196,19 +204,19 @@ def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
 
 def main():
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    print(f"[{now_utc}] Starting ZUBI Binance Futures 30m/1h Scan...")
+    print(f"[{now_utc}] Starting ZUBI Futures 30m/1h Scan...")
 
     symbols = get_top_symbols()
     setups = []
 
-    for sym, q_vol, pct_chg in symbols:
+    for inst_id, binance_sym, q_vol, pct_chg in symbols:
         try:
-            res = analyze_symbol(sym, q_vol, pct_chg)
+            res = analyze_symbol(inst_id, binance_sym, q_vol, pct_chg)
             if res:
                 setups.append(res)
-            time.sleep(0.08)  # Respect public rate limits
+            time.sleep(0.1)
         except Exception as e:
-            print(f"Error on {sym}: {e}")
+            print(f"Error on {binance_sym}: {e}")
 
     setups.sort(key=lambda x: x["score"], reverse=True)
     top_setups = setups[:MAX_SIGNALS_PER_SCAN]
@@ -216,10 +224,10 @@ def main():
     print(f"Scanned {len(symbols)} pairs | Found {len(setups)} valid setups.")
 
     if not top_setups:
-        return  # Stay silent when market is choppy so you only get clean alerts
+        return
 
     lines = [
-        f"⚡ <b>ZUBI BINANCE SNIPER (30M/1H)</b>",
+        f"⚡ <b>ZUBI SNIPER (30M/1H MOMENTUM)</b>",
         f"🕒 <code>{now_utc}</code> | Scanned: {len(symbols)} pairs\n",
     ]
 
@@ -234,7 +242,7 @@ def main():
             f"   📊 Vol Surge: <b>{s['vol_ratio']}x</b> | 30m RSI: <b>{s['rsi_30m']}</b> | 24h Move: <b>{s['pct_24h']}%</b>\n"
         )
 
-    lines.append("💡 <i>Use Post-Only / Limit order at Entry for 0% or lowest maker fee. No API link to Binance.</i>")
+    lines.append("💡 <i>Use Post-Only Limit order on Binance Futures (USDC pairs = 0% maker fee). Zero API connection.</i>")
     send_telegram("\n".join(lines))
 
 
