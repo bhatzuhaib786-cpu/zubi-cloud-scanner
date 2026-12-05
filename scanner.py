@@ -1,28 +1,23 @@
 import os
-import json
 import time
 import requests
+import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-BASE_URL = "https://contract.mexc.com/api/v1/contract"
-HEADERS = {"User-Agent": "Mozilla/5.0 (ZubiSniperCloud/7.0)"}
-STATE_FILE = "alert_cache.json"
-
-SL_ATR_MULT = 1.4
-TP1_RR = 1.5
-TP2_RR = 2.5
-MIN_SL_PCT = 0.65
-COOLDOWN_SECONDS = 7200
+BASE_URL = "https://fapi.binance.com"
+TOP_PAIRS_LIMIT = 45
+MIN_24H_QUOTE_VOL = 15_000_000  # $15M minimum liquidity
+MAX_SIGNALS_PER_SCAN = 3
+RR_TARGET = 1.3  # High-win-rate 1.3R target
 
 
 def send_telegram(text: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing.\n", text)
+        print("Missing Telegram credentials.")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
@@ -32,256 +27,215 @@ def send_telegram(text: str):
         "disable_web_page_preview": True,
     }
     try:
-        requests.post(url, json=payload, timeout=10)
+        r = requests.post(url, json=payload, timeout=15)
+        print("Telegram status:", r.status_code)
     except Exception as e:
-        print(f"Telegram error: {e}")
+        print("Telegram error:", e)
 
 
-def load_cache() -> dict:
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
+def get_top_symbols():
+    """Fetch top liquid perpetual futures symbols from Binance public API (zero auth)."""
+    r = requests.get(f"{BASE_URL}/fapi/v1/ticker/24hr", timeout=15)
+    r.raise_for_status()
+    tickers = r.json()
 
+    zero_fee_candidates = []
+    usdt_candidates = []
 
-def save_cache(cache: dict):
-    now = time.time()
-    cleaned = {k: v for k, v in cache.items() if now - v < COOLDOWN_SECONDS}
-    with open(STATE_FILE, "w") as f:
-        json.dump(cleaned, f)
-
-
-def get_contracts_and_tickers():
-    c_resp = requests.get(f"{BASE_URL}/detail", headers=HEADERS, timeout=12).json()
-    contracts = {}
-    for item in c_resp.get("data", []):
-        sym = item.get("symbol", "")
-        if not sym.endswith("_USDT") or item.get("state") != 0:
-            continue
-        if "STOCK" in sym.upper():
-            continue
-        maker = float(item.get("makerFeeRate", 0.0002))
-        taker = float(item.get("takerFeeRate", 0.0006))
-        max_lev = int(item.get("maxLeverage", 0))
-        contracts[sym] = {
-            "zero_fee": (maker == 0.0 or taker == 0.0),
-            "max_lev": max_lev,
-        }
-
-    t_resp = requests.get(f"{BASE_URL}/ticker", headers=HEADERS, timeout=12).json()
-    tickers = {}
-    for t in t_resp.get("data", []):
+    for t in tickers:
         sym = t.get("symbol", "")
-        if sym in contracts:
-            tickers[sym] = {
-                "last": float(t.get("lastPrice", 0)),
-                "rise_fall": float(t.get("riseFallRate", 0)) * 100,
-                "amount24": float(t.get("amount24", 0)),
-                "zero_fee": contracts[sym]["zero_fee"],
-                "max_lev": contracts[sym]["max_lev"],
-            }
-    return tickers
+        if "_" in sym:  # Skip quarterly delivery contracts
+            continue
+        try:
+            q_vol = float(t.get("quoteVolume", 0))
+            pct_chg = abs(float(t.get("priceChangePercent", 0)))
+        except (ValueError, TypeError):
+            continue
+
+        if q_vol < MIN_24H_QUOTE_VOL or pct_chg < 1.2:
+            continue
+
+        # Prioritize USDC and U (0% maker fee promo pairs) first
+        if sym.endswith("USDC") or sym.endswith("U"):
+            zero_fee_candidates.append((sym, q_vol, pct_chg))
+        elif sym.endswith("USDT"):
+            usdt_candidates.append((sym, q_vol, pct_chg))
+
+    zero_fee_candidates.sort(key=lambda x: x[1], reverse=True)
+    usdt_candidates.sort(key=lambda x: x[1], reverse=True)
+
+    combined = zero_fee_candidates[:20] + usdt_candidates[:TOP_PAIRS_LIMIT]
+    seen = set()
+    ordered = []
+    for sym, q_vol, pct_chg in combined:
+        if sym not in seen:
+            seen.add(sym)
+            ordered.append((sym, q_vol, pct_chg))
+    return ordered[:TOP_PAIRS_LIMIT]
 
 
-def fetch_klines(symbol: str, interval: str, limit: int = 80):
-    url = f"{BASE_URL}/kline/{symbol}"
-    params = {"interval": interval, "limit": limit}
-    r = requests.get(url, params=params, headers=HEADERS, timeout=8)
-    data = r.json().get("data", {})
-    if not data or "close" not in data or len(data["close"]) < 55:
+def fetch_klines(symbol: str, interval: str, limit: int = 80) -> pd.DataFrame:
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    r = requests.get(f"{BASE_URL}/fapi/v1/klines", params=params, timeout=12)
+    r.raise_for_status()
+    raw = r.json()
+    cols = [
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
+    ]
+    df = pd.DataFrame(raw, columns=cols)
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
+    return df
+
+
+def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    prev_close = df["close"].shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / period, adjust=False).mean()
+
+
+def analyze_symbol(symbol: str, q_vol: float, pct_chg: float):
+    df_1h = fetch_klines(symbol, "1h", 70)
+    df_30m = fetch_klines(symbol, "30m", 70)
+
+    if len(df_1h) < 55 or len(df_30m) < 55:
         return None
+
+    # 1H Trend Filter (use last closed candle -2)
+    df_1h["ema20"] = df_1h["close"].ewm(span=20, adjust=False).mean()
+    df_1h["ema50"] = df_1h["close"].ewm(span=50, adjust=False).mean()
+    df_1h["rsi"] = compute_rsi(df_1h["close"], 14)
+
+    h1 = df_1h.iloc[-2]
+    h1_bull = h1["ema20"] > h1["ema50"] and h1["close"] > h1["ema20"] and 50 <= h1["rsi"] <= 72
+    h1_bear = h1["ema20"] < h1["ema50"] and h1["close"] < h1["ema20"] and 28 <= h1["rsi"] <= 50
+
+    if not (h1_bull or h1_bear):
+        return None
+
+    # 30M Momentum & Pullback-Continuation Trigger
+    df_30m["ema9"] = df_30m["close"].ewm(span=9, adjust=False).mean()
+    df_30m["ema21"] = df_30m["close"].ewm(span=21, adjust=False).mean()
+    df_30m["rsi"] = compute_rsi(df_30m["close"], 14)
+    df_30m["atr"] = compute_atr(df_30m, 14)
+    df_30m["vol_ma"] = df_30m["volume"].rolling(20).mean()
+
+    c = df_30m.iloc[-2]   # Last closed 30m candle
+    prev = df_30m.iloc[-3]
+    live_price = df_30m.iloc[-1]["close"]
+
+    if pd.isna(c["vol_ma"]) or c["vol_ma"] == 0 or pd.isna(c["atr"]) or c["atr"] == 0:
+        return None
+
+    vol_ratio = c["volume"] / c["vol_ma"]
+    if vol_ratio < 1.35:  # Require real momentum volume surge
+        return None
+
+    candle_range = c["high"] - c["low"]
+    if candle_range == 0:
+        return None
+    body_ratio = abs(c["close"] - c["open"]) / candle_range
+    if body_ratio < 0.45:  # Reject weak doji/wick traps
+        return None
+
+    atr = c["atr"]
+    score = 0
+
+    if h1_bull and c["ema9"] > c["ema21"] and c["close"] > c["open"] and c["close"] > prev["high"]:
+        if not (48 <= c["rsi"] <= 69):
+            return None
+        side = "LONG"
+        # Maker Limit Entry placed slightly below live price for 0% / lowest maker fee fill
+        entry = round(min(live_price, c["close"]) - (0.12 * atr), 6)
+        sl = round(entry - (1.25 * atr), 6)
+        tp = round(entry + (1.25 * atr * RR_TARGET), 6)
+        score = vol_ratio * 10 + pct_chg + (c["rsi"] - 45) * 0.2
+
+    elif h1_bear and c["ema9"] < c["ema21"] and c["close"] < c["open"] and c["close"] < prev["low"]:
+        if not (31 <= c["rsi"] <= 52):
+            return None
+        side = "SHORT"
+        # Maker Limit Entry placed slightly above live price for 0% / lowest maker fee fill
+        entry = round(max(live_price, c["close"]) + (0.12 * atr), 6)
+        sl = round(entry + (1.25 * atr), 6)
+        tp = round(entry - (1.25 * atr * RR_TARGET), 6)
+        score = vol_ratio * 10 + pct_chg + (55 - c["rsi"]) * 0.2
+    else:
+        return None
+
+    fee_tag = "0% MAKER FEE (USDC/U)" if (symbol.endswith("USDC") or symbol.endswith("U")) else "LOW MAKER FEE (LIMIT)"
+    if symbol.endswith("USDC") or symbol.endswith("U"):
+        score += 5  # Bonus priority for 0% maker fee pairs
+
     return {
-        "open": np.array(data["open"], dtype=float),
-        "high": np.array(data["high"], dtype=float),
-        "low": np.array(data["low"], dtype=float),
-        "close": np.array(data["close"], dtype=float),
-        "vol": np.array(data["vol"], dtype=float),
+        "symbol": symbol,
+        "side": side,
+        "entry": entry,
+        "sl": sl,
+        "tp": tp,
+        "vol_ratio": round(vol_ratio, 2),
+        "rsi_30m": round(c["rsi"], 1),
+        "pct_24h": round(pct_chg, 1),
+        "fee_tag": fee_tag,
+        "score": round(score, 2),
     }
 
 
-def ema(arr: np.ndarray, period: int) -> np.ndarray:
-    alpha = 2.0 / (period + 1)
-    out = np.zeros_like(arr)
-    out[0] = arr[0]
-    for i in range(1, len(arr)):
-        out[i] = alpha * arr[i] + (1 - alpha) * out[i - 1]
-    return out
-
-
-def rsi(arr: np.ndarray, period: int = 14) -> float:
-    deltas = np.diff(arr)
-    gains = np.where(deltas > 0, deltas, 0.0)
-    losses = np.where(deltas < 0, -deltas, 0.0)
-    avg_gain = np.mean(gains[-period:])
-    avg_loss = np.mean(losses[-period:])
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-def atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int = 14) -> float:
-    tr = np.maximum(
-        high[1:] - low[1:],
-        np.maximum(np.abs(high[1:] - close[:-1]), np.abs(low[1:] - close[:-1])),
-    )
-    return float(np.mean(tr[-period:]))
-
-
-def analyze_symbol(sym: str, meta: dict):
-    try:
-        k5 = fetch_klines(sym, "Min5", 70)
-        k60 = fetch_klines(sym, "Min60", 60)
-        if not k5 or not k60:
-            return None
-
-        c5, h5, l5, o5, v5 = k5["close"], k5["high"], k5["low"], k5["open"], k5["vol"]
-        c60 = k60["close"]
-
-        ema50_1h = ema(c60, 50)[-1]
-        trend_1h = "UP" if c60[-1] > ema50_1h else "DOWN"
-
-        ema21_5m = ema(c5, 21)
-        ema50_5m = ema(c5, 50)
-        curr_rsi = rsi(c5, 14)
-        curr_atr = atr(h5, l5, c5, 14)
-
-        price = c5[-1]
-        prev_close = c5[-2]
-        vol_ratio = v5[-1] / (np.mean(v5[-20:-1]) + 1e-9)
-
-        if curr_atr <= 0 or price <= 0:
-            return None
-
-        direction = None
-        score = 0
-
-        if trend_1h == "UP" and ema21_5m[-1] > ema50_5m[-1] and price > ema50_5m[-1]:
-            pulled_back = min(l5[-3:]) <= ema21_5m[-1] * 1.003
-            bouncing = price > prev_close and c5[-1] > o5[-1]
-            if pulled_back and bouncing and 42 <= curr_rsi <= 62 and vol_ratio >= 1.15:
-                direction = "LONG"
-                score = 80 + min(15, int(vol_ratio * 5))
-
-        elif trend_1h == "DOWN" and ema21_5m[-1] < ema50_5m[-1] and price < ema50_5m[-1]:
-            pulled_back = max(h5[-3:]) >= ema21_5m[-1] * 0.997
-            rejecting = price < prev_close and c5[-1] < o5[-1]
-            if pulled_back and rejecting and 38 <= curr_rsi <= 58 and vol_ratio >= 1.15:
-                direction = "SHORT"
-                score = 80 + min(15, int(vol_ratio * 5))
-
-        if not direction:
-            return None
-
-        sl_dist = curr_atr * SL_ATR_MULT
-        sl_pct = (sl_dist / price) * 100
-        if sl_pct < MIN_SL_PCT:
-            return None
-
-        if direction == "LONG":
-            sl = price - sl_dist
-            tp1 = price + (sl_dist * TP1_RR)
-            tp2 = price + (sl_dist * TP2_RR)
-        else:
-            sl = price + sl_dist
-            tp1 = price - (sl_dist * TP1_RR)
-            tp2 = price - (sl_dist * TP2_RR)
-
-        is_high_vol = abs(meta["rise_fall"]) >= 6.0 or vol_ratio >= 2.0
-        mode = "MODE_B_VOL" if (is_high_vol and not meta["zero_fee"]) else "MODE_A_ZERO"
-
-        return {
-            "symbol": sym,
-            "direction": direction,
-            "mode": mode,
-            "zero_fee": meta["zero_fee"],
-            "max_lev": meta["max_lev"],
-            "change_24h": meta["rise_fall"],
-            "price": price,
-            "sl": sl,
-            "tp1": tp1,
-            "tp2": tp2,
-            "rsi": curr_rsi,
-            "vol_ratio": vol_ratio,
-            "score": score,
-        }
-    except Exception:
-        return None
-
-
 def main():
-    start_ts = time.time()
-    tickers = get_contracts_and_tickers()
-    cache = load_cache()
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    print(f"[{now_utc}] Starting ZUBI Binance Futures 30m/1h Scan...")
 
-    zero_fee_pool = [
-        (s, m) for s, m in tickers.items()
-        if m["zero_fee"] and m["amount24"] >= 2_000_000
-    ]
-    zero_fee_pool.sort(key=lambda x: x[1]["amount24"], reverse=True)
+    symbols = get_top_symbols()
+    setups = []
 
-    vol_pool = [
-        (s, m) for s, m in tickers.items()
-        if abs(m["rise_fall"]) >= 5.0 and m["amount24"] >= 3_000_000
-    ]
-    vol_pool.sort(key=lambda x: abs(x[1]["rise_fall"]), reverse=True)
-
-    candidates = {}
-    for s, m in zero_fee_pool[:45] + vol_pool[:25]:
-        candidates[s] = m
-
-    results = []
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        futures = {pool.submit(analyze_symbol, s, m): s for s, m in candidates.items()}
-        for fut in as_completed(futures):
-            res = fut.result()
+    for sym, q_vol, pct_chg in symbols:
+        try:
+            res = analyze_symbol(sym, q_vol, pct_chg)
             if res:
-                cache_key = f"{res['symbol']}_{res['direction']}"
-                if cache_key not in cache:
-                    results.append(res)
+                setups.append(res)
+            time.sleep(0.08)  # Respect public rate limits
+        except Exception as e:
+            print(f"Error on {sym}: {e}")
 
-    results.sort(key=lambda x: (x["score"], x["vol_ratio"]), reverse=True)
-    top_signals = results[:4]
+    setups.sort(key=lambda x: x["score"], reverse=True)
+    top_setups = setups[:MAX_SIGNALS_PER_SCAN]
 
-    elapsed = round(time.time() - start_ts, 1)
-    now_utc = datetime.now(timezone.utc).strftime("%H:%M UTC")
+    print(f"Scanned {len(symbols)} pairs | Found {len(setups)} valid setups.")
 
-    if not top_signals:
-        print(f"[{now_utc}] Scanned {len(candidates)} pairs in {elapsed}s — No new clean setups.")
-        save_cache(cache)
-        return
+    if not top_setups:
+        return  # Stay silent when market is choppy so you only get clean alerts
 
-    for sig in top_signals:
-        cache[f"{sig['symbol']}_{sig['direction']}"] = time.time()
+    lines = [
+        f"⚡ <b>ZUBI BINANCE SNIPER (30M/1H)</b>",
+        f"🕒 <code>{now_utc}</code> | Scanned: {len(symbols)} pairs\n",
+    ]
 
-        if sig["mode"] == "MODE_A_ZERO":
-            header = "🟦 <b>MODE A: ZERO-FEE SNIPER</b>"
-        else:
-            header = "🔥 <b>MODE B: HIGH-VOLATILITY MOVER</b>"
-
-        dir_badge = "🟢 <b>LONG (UP)</b>" if sig["direction"] == "LONG" else "🔴 <b>SHORT (DOWN)</b>"
-        fee_tag = "✅ 0% FEE" if sig["zero_fee"] else f"⚡ {sig['change_24h']:+.1f}% 24h"
-        dec = 6 if sig["price"] < 0.1 else (4 if sig["price"] < 10 else 2)
-
-        msg = (
-            f"{header}\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"🪙 <b>{sig['symbol']}</b> | {dir_badge}\n"
-            f"🏷 {fee_tag} | Max Lev: {sig['max_lev']}x | Score: {sig['score']}/100\n\n"
-            f"🎯 <b>Entry Zone:</b> <code>{sig['price']:.{dec}f}</code>\n"
-            f"🛑 <b>Stop Loss:</b> <code>{sig['sl']:.{dec}f}</code>\n"
-            f"💰 <b>TP 1 (1.5R):</b> <code>{sig['tp1']:.{dec}f}</code>\n"
-            f"🚀 <b>TP 2 (2.5R):</b> <code>{sig['tp2']:.{dec}f}</code>\n\n"
-            f"📊 RSI(14): {sig['rsi']:.1f} | Vol Surge: {sig['vol_ratio']:.1f}x\n"
-            f"⏱ Scanned {len(candidates)} pairs in {elapsed}s ({now_utc})"
+    for idx, s in enumerate(top_setups, 1):
+        icon = "🟢" if s["side"] == "LONG" else "🔴"
+        lines.append(
+            f"{idx}. {icon} <b>{s['symbol']} — {s['side']}</b>\n"
+            f"   🏷 <i>{s['fee_tag']}</i>\n"
+            f"   🎯 <b>Limit Entry:</b> <code>{s['entry']}</code>\n"
+            f"   ✅ <b>Take Profit (1.3R):</b> <code>{s['tp']}</code>\n"
+            f"   🛑 <b>Stop Loss:</b> <code>{s['sl']}</code>\n"
+            f"   📊 Vol Surge: <b>{s['vol_ratio']}x</b> | 30m RSI: <b>{s['rsi_30m']}</b> | 24h Move: <b>{s['pct_24h']}%</b>\n"
         )
-        send_telegram(msg)
-        print(f"Sent alert: {sig['symbol']} {sig['direction']}")
 
-    save_cache(cache)
+    lines.append("💡 <i>Use Post-Only / Limit order at Entry for 0% or lowest maker fee. No API link to Binance.</i>")
+    send_telegram("\n".join(lines))
 
 
 if __name__ == "__main__":
