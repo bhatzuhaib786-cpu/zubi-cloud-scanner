@@ -1,249 +1,189 @@
 import os
+import json
 import time
-import requests
-import pandas as pd
-import numpy as np
+import urllib.request
 from datetime import datetime, timezone
 
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-# Unrestricted global public market feed (works on GitHub US runners with zero API keys)
-BASE_URL = "https://www.okx.com"
-TOP_PAIRS_LIMIT = 45
-MIN_24H_QUOTE_VOL = 10_000_000  # $10M minimum 24h liquidity
-MAX_SIGNALS_PER_SCAN = 3
-RR_TARGET = 1.3  # High-win-rate 1.3R target
+STATE_FILE = "cooldown_state.json"
+COOLDOWN_SEC = 1800          # 30 min cooldown per coin so you don't get spammed
+MIN_24H_QUOTE_VOL = 5_000_000  # $5M+ 24h volume (includes explosive low-caps, skips dead coins)
+MAX_PAIRS_TO_SCAN = 120      # Top 120 most active/volatile USDT perpetuals
+VOL_SPIKE_MULT = 3.0         # Current 5m volume >= 3.0x average of last 12 5m candles
+MIN_CANDLE_MOVE_PCT = 0.75   # Minimum 0.75% 5m impulse candle body
+MAX_CANDLE_MOVE_PCT = 3.20   # Skip if already pumped/dumped >3.2% (prevents chasing exhausted wicks)
+TP1_PCT = 0.020              # +2.0% TP1 (move SL to entry here)
+TP2_PCT = 0.030              # +3.0% TP2
+SL_PCT = 0.015               # -1.5% hard Stop Loss
+
+BINANCE_FAPI = "https://fapi.binance.com"
 
 
-def send_telegram(text: str):
+def fetch_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_telegram(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("Missing Telegram credentials.")
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {
+    payload = json.dumps({
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
         "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=15)
-        print("Telegram status:", r.status_code)
-    except Exception as e:
-        print("Telegram error:", e)
+        "disable_web_page_preview": True
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        resp.read()
 
 
-def get_top_symbols():
-    """Fetch top liquid perpetual swap symbols from unrestricted public API (zero auth)."""
-    r = requests.get(f"{BASE_URL}/api/v5/market/tickers?instType=SWAP", timeout=15)
-    r.raise_for_status()
-    tickers = r.json().get("data", [])
-
-    zero_fee_candidates = []
-    usdt_candidates = []
-
-    for t in tickers:
-        inst_id = t.get("instId", "")  # e.g., BTC-USDT-SWAP or BTC-USDC-SWAP
-        parts = inst_id.split("-")
-        if len(parts) != 3 or parts[2] != "SWAP":
-            continue
-        base, quote = parts[0], parts[1]
-        if quote not in ("USDT", "USDC"):
-            continue
-
+def load_state():
+    if os.path.exists(STATE_FILE):
         try:
-            last = float(t.get("last", 0))
-            open24 = float(t.get("open24h", 0))
-            vol_ccy = float(t.get("volCcy24h", 0))  # Volume in base coin
-            q_vol = vol_ccy * last
-            pct_chg = abs((last - open24) / open24 * 100) if open24 > 0 else 0
-        except (ValueError, TypeError):
-            continue
-
-        if q_vol < MIN_24H_QUOTE_VOL or pct_chg < 1.2:
-            continue
-
-        binance_sym = f"{base}{quote}"
-        if quote == "USDC":
-            zero_fee_candidates.append((inst_id, binance_sym, q_vol, pct_chg))
-        else:
-            usdt_candidates.append((inst_id, binance_sym, q_vol, pct_chg))
-
-    zero_fee_candidates.sort(key=lambda x: x[2], reverse=True)
-    usdt_candidates.sort(key=lambda x: x[2], reverse=True)
-
-    combined = zero_fee_candidates[:15] + usdt_candidates[:TOP_PAIRS_LIMIT]
-    seen = set()
-    ordered = []
-    for item in combined:
-        if item[1] not in seen:
-            seen.add(item[1])
-            ordered.append(item)
-    return ordered[:TOP_PAIRS_LIMIT]
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
 
 
-def fetch_klines(inst_id: str, bar: str, limit: int = 75) -> pd.DataFrame:
-    params = {"instId": inst_id, "bar": bar, "limit": limit}
-    r = requests.get(f"{BASE_URL}/api/v5/market/candles", params=params, timeout=12)
-    r.raise_for_status()
-    raw = r.json().get("data", [])
-    # OKX returns newest first -> reverse to chronological order
-    raw = list(reversed(raw))
-    cols = ["ts", "open", "high", "low", "close", "vol", "volCcy", "volCcyQuote", "confirm"]
-    df = pd.DataFrame(raw, columns=cols)
-    for c in ["open", "high", "low", "close", "volCcyQuote"]:
-        df[c] = df[c].astype(float)
-    df["volume"] = df["volCcyQuote"]
-    return df
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
 
 
-def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
-
-
-def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    prev_close = df["close"].shift(1)
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - prev_close).abs(),
-        (df["low"] - prev_close).abs()
-    ], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / period, adjust=False).mean()
-
-
-def analyze_symbol(inst_id: str, binance_sym: str, q_vol: float, pct_chg: float):
-    df_1h = fetch_klines(inst_id, "1H", 70)
-    df_30m = fetch_klines(inst_id, "30m", 70)
-
-    if len(df_1h) < 55 or len(df_30m) < 55:
-        return None
-
-    # 1H Trend Filter (last closed candle -2)
-    df_1h["ema20"] = df_1h["close"].ewm(span=20, adjust=False).mean()
-    df_1h["ema50"] = df_1h["close"].ewm(span=50, adjust=False).mean()
-    df_1h["rsi"] = compute_rsi(df_1h["close"], 14)
-
-    h1 = df_1h.iloc[-2]
-    h1_bull = h1["ema20"] > h1["ema50"] and h1["close"] > h1["ema20"] and 50 <= h1["rsi"] <= 72
-    h1_bear = h1["ema20"] < h1["ema50"] and h1["close"] < h1["ema20"] and 28 <= h1["rsi"] <= 50
-
-    if not (h1_bull or h1_bear):
-        return None
-
-    # 30M Momentum & Pullback-Continuation Trigger
-    df_30m["ema9"] = df_30m["close"].ewm(span=9, adjust=False).mean()
-    df_30m["ema21"] = df_30m["close"].ewm(span=21, adjust=False).mean()
-    df_30m["rsi"] = compute_rsi(df_30m["close"], 14)
-    df_30m["atr"] = compute_atr(df_30m, 14)
-    df_30m["vol_ma"] = df_30m["volume"].rolling(20).mean()
-
-    c = df_30m.iloc[-2]
-    prev = df_30m.iloc[-3]
-    live_price = df_30m.iloc[-1]["close"]
-
-    if pd.isna(c["vol_ma"]) or c["vol_ma"] == 0 or pd.isna(c["atr"]) or c["atr"] == 0:
-        return None
-
-    vol_ratio = c["volume"] / c["vol_ma"]
-    if vol_ratio < 1.35:
-        return None
-
-    candle_range = c["high"] - c["low"]
-    if candle_range == 0:
-        return None
-    body_ratio = abs(c["close"] - c["open"]) / candle_range
-    if body_ratio < 0.45:
-        return None
-
-    atr = c["atr"]
-    score = 0
-
-    if h1_bull and c["ema9"] > c["ema21"] and c["close"] > c["open"] and c["close"] > prev["high"]:
-        if not (48 <= c["rsi"] <= 69):
-            return None
-        side = "LONG"
-        entry = round(min(live_price, c["close"]) - (0.12 * atr), 6)
-        sl = round(entry - (1.25 * atr), 6)
-        tp = round(entry + (1.25 * atr * RR_TARGET), 6)
-        score = vol_ratio * 10 + pct_chg + (c["rsi"] - 45) * 0.2
-
-    elif h1_bear and c["ema9"] < c["ema21"] and c["close"] < c["open"] and c["close"] < prev["low"]:
-        if not (31 <= c["rsi"] <= 52):
-            return None
-        side = "SHORT"
-        entry = round(max(live_price, c["close"]) + (0.12 * atr), 6)
-        sl = round(entry + (1.25 * atr), 6)
-        tp = round(entry - (1.25 * atr * RR_TARGET), 6)
-        score = vol_ratio * 10 + pct_chg + (55 - c["rsi"]) * 0.2
-    else:
-        return None
-
-    is_zero_fee = binance_sym.endswith("USDC")
-    fee_tag = "0% MAKER FEE (USDC PAIR)" if is_zero_fee else "LOW MAKER FEE (LIMIT / CHECK USDC)"
-    if is_zero_fee:
-        score += 5
-
-    return {
-        "symbol": binance_sym,
-        "side": side,
-        "entry": entry,
-        "sl": sl,
-        "tp": tp,
-        "vol_ratio": round(vol_ratio, 2),
-        "rsi_30m": round(c["rsi"], 1),
-        "pct_24h": round(pct_chg, 1),
-        "fee_tag": fee_tag,
-        "score": round(score, 2),
+def get_active_symbols():
+    info = fetch_json(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo")
+    trading_usdt = {
+        s["symbol"]
+        for s in info.get("symbols", [])
+        if s.get("contractType") == "PERPETUAL"
+        and s.get("quoteAsset") == "USDT"
+        and s.get("status") == "TRADING"
     }
+
+    tickers = fetch_json(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr")
+    candidates = []
+    for t in tickers:
+        sym = t.get("symbol")
+        if sym not in trading_usdt:
+            continue
+        qvol = float(t.get("quoteVolume", 0))
+        pct = abs(float(t.get("priceChangePercent", 0)))
+        if qvol >= MIN_24H_QUOTE_VOL:
+            score = pct * (qvol ** 0.25)
+            candidates.append((score, sym))
+
+    candidates.sort(reverse=True)
+    return [sym for _, sym in candidates[:MAX_PAIRS_TO_SCAN]]
+
+
+def check_symbol(symbol):
+    klines = fetch_json(f"{BINANCE_FAPI}/fapi/v1/klines?symbol={symbol}&interval=5m&limit=20")
+    if len(klines) < 16:
+        return None
+
+    prev_candles = klines[-14:-2]
+    closed_c = klines[-2]
+    live_c = klines[-1]
+
+    avg_vol = sum(float(c[7]) for c in prev_candles) / len(prev_candles)
+    if avg_vol <= 0:
+        return None
+
+    c = live_c if float(live_c[7]) > float(closed_c[7]) else closed_c
+    o = float(c[1])
+    h = float(c[2])
+    l = float(c[3])
+    close = float(c[4])
+    qvol = float(c[7])
+
+    vol_ratio = qvol / avg_vol
+    if vol_ratio < VOL_SPIKE_MULT:
+        return None
+
+    move_pct = ((close - o) / o) * 100.0
+    abs_move = abs(move_pct)
+    if abs_move < MIN_CANDLE_MOVE_PCT or abs_move > MAX_CANDLE_MOVE_PCT:
+        return None
+
+    range_high = max(float(x[2]) for x in prev_candles)
+    range_low = min(float(x[3]) for x in prev_candles)
+
+    candle_range = h - l
+    if candle_range <= 0:
+        return None
+
+    if move_pct > 0 and close > range_high and ((close - l) / candle_range) >= 0.70:
+        tp1 = close * (1 + TP1_PCT)
+        tp2 = close * (1 + TP2_PCT)
+        sl = close * (1 - SL_PCT)
+        return ("LONG", close, tp1, tp2, sl, vol_ratio, move_pct)
+
+    if move_pct < 0 and close < range_low and ((h - close) / candle_range) >= 0.70:
+        tp1 = close * (1 - TP1_PCT)
+        tp2 = close * (1 - TP2_PCT)
+        sl = close * (1 + SL_PCT)
+        return ("SHORT", close, tp1, tp2, sl, vol_ratio, move_pct)
+
+    return None
+
+
+def fmt_price(p):
+    if p >= 100:
+        return f"{p:.2f}"
+    if p >= 1:
+        return f"{p:.4f}"
+    if p >= 0.01:
+        return f"{p:.5f}"
+    return f"{p:.6f}"
 
 
 def main():
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    print(f"[{now_utc}] Starting ZUBI Futures 30m/1h Scan...")
+    now_ts = int(time.time())
+    state = load_state()
+    state = {k: v for k, v in state.items() if now_ts - v < COOLDOWN_SEC}
 
-    symbols = get_top_symbols()
-    setups = []
+    symbols = get_active_symbols()
+    signals_sent = 0
 
-    for inst_id, binance_sym, q_vol, pct_chg in symbols:
+    for sym in symbols:
+        if sym in state:
+            continue
         try:
-            res = analyze_symbol(inst_id, binance_sym, q_vol, pct_chg)
-            if res:
-                setups.append(res)
-            time.sleep(0.1)
-        except Exception as e:
-            print(f"Error on {binance_sym}: {e}")
+            res = check_symbol(sym)
+        except Exception:
+            continue
 
-    setups.sort(key=lambda x: x["score"], reverse=True)
-    top_setups = setups[:MAX_SIGNALS_PER_SCAN]
+        if res:
+            side, entry, tp1, tp2, sl, vol_ratio, move_pct = res
+            icon = "🟢" if side == "LONG" else "🔴"
+            sign = "+" if side == "LONG" else "-"
+            msg = (
+                f"{icon} <b>{side} {sym}</b> (ZUBI v9.0 Impulse)\n\n"
+                f"📍 <b>Entry (Market):</b> <code>{fmt_price(entry)}</code>\n"
+                f"🎯 <b>TP1 ({sign}2.0%):</b> <code>{fmt_price(tp1)}</code>\n"
+                f"🎯 <b>TP2 ({sign}3.0%):</b> <code>{fmt_price(tp2)}</code>\n"
+                f"🛑 <b>SL (1.5%):</b> <code>{fmt_price(sl)}</code>\n\n"
+                f"⚡ <b>5m Vol Spike:</b> {vol_ratio:.1f}x | <b>Move:</b> {move_pct:+.2f}%\n"
+                f"🛡 <i>At TP1: close 50% &amp; move SL to entry. Exit if stalled 15m.</i>"
+            )
+            send_telegram(msg)
+            state[sym] = now_ts
+            signals_sent += 1
+            if signals_sent >= 3:
+                break
+        time.sleep(0.05)
 
-    print(f"Scanned {len(symbols)} pairs | Found {len(setups)} valid setups.")
-
-    if not top_setups:
-        return
-
-    lines = [
-        f"⚡ <b>ZUBI SNIPER (30M/1H MOMENTUM)</b>",
-        f"🕒 <code>{now_utc}</code> | Scanned: {len(symbols)} pairs\n",
-    ]
-
-    for idx, s in enumerate(top_setups, 1):
-        icon = "🟢" if s["side"] == "LONG" else "🔴"
-        lines.append(
-            f"{idx}. {icon} <b>{s['symbol']} — {s['side']}</b>\n"
-            f"   🏷 <i>{s['fee_tag']}</i>\n"
-            f"   🎯 <b>Limit Entry:</b> <code>{s['entry']}</code>\n"
-            f"   ✅ <b>Take Profit (1.3R):</b> <code>{s['tp']}</code>\n"
-            f"   🛑 <b>Stop Loss:</b> <code>{s['sl']}</code>\n"
-            f"   📊 Vol Surge: <b>{s['vol_ratio']}x</b> | 30m RSI: <b>{s['rsi_30m']}</b> | 24h Move: <b>{s['pct_24h']}%</b>\n"
-        )
-
-    lines.append("💡 <i>Use Post-Only Limit order on Binance Futures (USDC pairs = 0% maker fee). Zero API connection.</i>")
-    send_telegram("\n".join(lines))
+    save_state(state)
+    utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    print(f"[{utc_str}] Scanned {len(symbols)} active pairs | Signals sent: {signals_sent}")
 
 
 if __name__ == "__main__":
