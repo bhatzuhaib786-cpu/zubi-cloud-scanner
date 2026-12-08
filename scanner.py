@@ -8,17 +8,18 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 STATE_FILE = "cooldown_state.json"
-COOLDOWN_SEC = 1800          # 30 min cooldown per coin so you don't get spammed
-MIN_24H_QUOTE_VOL = 5_000_000  # $5M+ 24h volume (includes explosive low-caps, skips dead coins)
-MAX_PAIRS_TO_SCAN = 120      # Top 120 most active/volatile USDT perpetuals
-VOL_SPIKE_MULT = 3.0         # Current 5m volume >= 3.0x average of last 12 5m candles
-MIN_CANDLE_MOVE_PCT = 0.75   # Minimum 0.75% 5m impulse candle body
-MAX_CANDLE_MOVE_PCT = 3.20   # Skip if already pumped/dumped >3.2% (prevents chasing exhausted wicks)
-TP1_PCT = 0.020              # +2.0% TP1 (move SL to entry here)
-TP2_PCT = 0.030              # +3.0% TP2
-SL_PCT = 0.015               # -1.5% hard Stop Loss
+COOLDOWN_SEC = 1800            # 30 min cooldown per coin
+MIN_24H_QUOTE_VOL = 3_000_000  # $3M+ 24h volume (catches active low-caps & mid-caps)
+MAX_PAIRS_TO_SCAN = 120        # Top 120 most volatile/active USDT pairs
+VOL_SPIKE_MULT = 3.0           # Current 5m volume >= 3.0x average of previous 12 5m candles
+MIN_CANDLE_MOVE_PCT = 0.75     # Minimum 0.75% 5m impulse move
+MAX_CANDLE_MOVE_PCT = 3.20     # Skip if already moved >3.2% (prevents chasing late wicks)
+TP1_PCT = 0.020                # +2.0% TP1 (close 50% & move SL to entry)
+TP2_PCT = 0.030                # +3.0% TP2
+SL_PCT = 0.015                 # -1.5% Stop Loss
 
-BINANCE_FAPI = "https://fapi.binance.com"
+# Official Binance public market data mirror (bypasses US GitHub runner HTTP 451)
+BINANCE_DATA_API = "https://data-api.binance.vision"
 
 
 def fetch_json(url):
@@ -59,21 +60,18 @@ def save_state(state):
 
 
 def get_active_symbols():
-    info = fetch_json(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo")
-    trading_usdt = {
-        s["symbol"]
-        for s in info.get("symbols", [])
-        if s.get("contractType") == "PERPETUAL"
-        and s.get("quoteAsset") == "USDT"
-        and s.get("status") == "TRADING"
-    }
-
-    tickers = fetch_json(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr")
+    tickers = fetch_json(f"{BINANCE_DATA_API}/api/v3/ticker/24hr")
+    excluded_bases = ("USDC", "FDUSD", "TUSD", "BUSD", "USDP", "DAI", "EUR", "AEUR", "PAXG", "WBTC")
     candidates = []
+
     for t in tickers:
-        sym = t.get("symbol")
-        if sym not in trading_usdt:
+        sym = t.get("symbol", "")
+        if not sym.endswith("USDT"):
             continue
+        base = sym[:-4]
+        if base in excluded_bases or base.endswith(("UP", "DOWN", "BULL", "BEAR")):
+            continue
+
         qvol = float(t.get("quoteVolume", 0))
         pct = abs(float(t.get("priceChangePercent", 0)))
         if qvol >= MIN_24H_QUOTE_VOL:
@@ -85,7 +83,7 @@ def get_active_symbols():
 
 
 def check_symbol(symbol):
-    klines = fetch_json(f"{BINANCE_FAPI}/fapi/v1/klines?symbol={symbol}&interval=5m&limit=20")
+    klines = fetch_json(f"{BINANCE_DATA_API}/api/v3/klines?symbol={symbol}&interval=5m&limit=20")
     if len(klines) < 16:
         return None
 
