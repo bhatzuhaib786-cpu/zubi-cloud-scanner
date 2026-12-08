@@ -1,9 +1,12 @@
-name: ZUBI Binance 30m/1h Scanner
+name: ZUBI Sniper v9.0 Fast Scanner
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   scan:
@@ -17,11 +20,15 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: pip install requests pandas numpy
-
-      - name: Run Binance Futures Scanner
+      - name: Run ZUBI v9.0 Scanner
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py
+
+      - name: Save cooldown state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add cooldown_state.json || true
+          git diff --staged --quiet || (git commit -m "Update cooldown state" && git push)
