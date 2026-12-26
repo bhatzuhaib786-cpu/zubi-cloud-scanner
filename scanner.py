@@ -6,26 +6,12 @@ from datetime import datetime, timezone
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-BASE_URLS = [
-    "https://fapi.binance.com",
-    "https://fapi1.binance.com",
-    "https://fapi2.binance.com",
-]
+# Official Binance public market data mirror (works from GitHub Actions IPs)
+DATA_BASE = "https://data-api.binance.vision"
 
 MIN_24H_QUOTE_VOL = 15_000_000   # $15M minimum liquidity
 MIN_24H_RANGE_PCT = 6.0          # At least 6% 24h high-low swing
 MAX_ALERTS_PER_RUN = 2           # Top 2 strongest setups per run
-
-
-def get_working_base_url():
-    for base in BASE_URLS:
-        try:
-            r = requests.get(f"{base}/fapi/v1/time", timeout=8)
-            if r.status_code == 200:
-                return base
-        except Exception:
-            pass
-    return None
 
 
 def send_telegram(text):
@@ -90,16 +76,16 @@ def fmt_price(p):
 
 
 def main():
-    base = get_working_base_url()
-    if not base:
-        send_telegram("⚠️ <b>Scanner Alert:</b> Binance blocked this runner IP (HTTP 451). Re-run or trigger via cron-job.org.")
+    r = requests.get(f"{DATA_BASE}/api/v3/ticker/24hr", timeout=15)
+    if r.status_code != 200:
+        send_telegram(f"⚠️ <b>Scanner Error:</b> data-api returned HTTP {r.status_code}")
         return
 
-    tickers = requests.get(f"{base}/fapi/v1/ticker/24hr", timeout=15).json()
+    tickers = r.json()
     hot = []
     for t in tickers:
         sym = t.get("symbol", "")
-        if not sym.endswith("USDT") or sym in ("USDCUSDT", "FDUSDUSDT"):
+        if not sym.endswith("USDT") or sym in ("USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT"):
             continue
         qvol = float(t.get("quoteVolume", 0))
         hi = float(t.get("highPrice", 0))
@@ -116,7 +102,7 @@ def main():
     for sym, rng, chg, qvol in hot[:40]:
         try:
             kl = requests.get(
-                f"{base}/fapi/v1/klines",
+                f"{DATA_BASE}/api/v3/klines",
                 params={"symbol": sym, "interval": "15m", "limit": 60},
                 timeout=10,
             ).json()
