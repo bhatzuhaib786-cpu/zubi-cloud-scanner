@@ -9,8 +9,8 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Official Binance public market data mirror (works from GitHub Actions IPs)
 DATA_BASE = "https://data-api.binance.vision"
 
-MIN_24H_QUOTE_VOL = 15_000_000   # $15M minimum liquidity
-MIN_24H_RANGE_PCT = 6.0          # At least 6% 24h high-low swing
+MIN_24H_QUOTE_VOL = 3_000_000    # $3M minimum liquidity
+MIN_24H_RANGE_PCT = 3.5          # At least 3.5% 24h high-low swing
 MAX_ALERTS_PER_RUN = 2           # Top 2 strongest setups per run
 
 
